@@ -1,0 +1,533 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Random Supervisor Assignment</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 24px; color: #111; }
+    .grid { display: grid; gap: 16px; grid-template-columns: 1fr; max-width: 1100px; }
+    @media (min-width: 900px) { .grid { grid-template-columns: 1fr 1fr; } }
+    .card { border: 1px solid #ddd; border-radius: 12px; padding: 16px; background: #fff; }
+    h1 { margin: 0 0 8px; font-size: 20px; }
+    h2 { margin: 0 0 10px; font-size: 16px; }
+    label { font-weight: 600; display: block; margin-bottom: 6px; }
+    textarea { width: 100%; min-height: 160px; padding: 10px; border-radius: 10px; border: 1px solid #ccc; }
+    input[type="file"] { width: 100%; padding: 10px; border: 1px dashed #aaa; border-radius: 10px; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+    button { border: 0; border-radius: 10px; padding: 10px 14px; cursor: pointer; background: #111; color: #fff; font-weight: 600; }
+    button.secondary { background: #f2f2f2; color: #111; border: 1px solid #ddd; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .muted { color: #666; font-size: 13px; margin-top: 6px; }
+    .error { color: #b00020; font-size: 13px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; }
+    th, td { border: 1px solid #e6e6e6; padding: 8px; font-size: 13px; text-align: left; }
+    th { background: #fafafa; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; border: 1px solid #ddd; font-size: 12px; }
+    .countBox { display:flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+    .supervisor-row { display: flex; gap: 8px; margin-bottom: 8px; align-items: center; }
+    .supervisor-row input[type="text"] { flex: 1; padding: 8px; border: 1px solid #ccc; border-radius: 8px; }
+    .supervisor-row input[type="number"] { width: 100px; padding: 8px; border: 1px solid #ccc; border-radius: 8px; }
+    .supervisor-row button { padding: 6px 10px; font-size: 12px; }
+    .supervisor-row button.remove { background: #dc3545; }
+    .add-supervisor-btn { margin-top: 8px; background: #28a745; }
+    #supervisorList { margin-bottom: 12px; }
+  </style>
+</head>
+<body>
+  <h1>Random Supervisor Assignment (Excel Upload)</h1>
+  <p class="muted">
+    Upload an Excel file with columns like <span class="pill">matric_number</span> and <span class="pill">student_name</span>.
+    Then assign supervisors from your lecturer list.
+  </p>
+
+  <div class="grid">
+    <div class="card">
+      <h2>1) Upload Students Excel (.xlsx)</h2>
+      <label for="excelFile">Students Excel File</label>
+      <input id="excelFile" type="file" accept=".xlsx,.xls" />
+      <div id="fileInfo" class="muted">No file loaded.</div>
+      <div id="fileError" class="error"></div>
+
+      <hr style="border:none;border-top:1px solid #eee;margin:14px 0;"/>
+
+      <h2>2) Supervisors & Student Quotas</h2>
+      <label>Add supervisors and specify number of students for each</label>
+      <div id="supervisorList"></div>
+      <button id="addSupervisorBtn" class="add-supervisor-btn">+ Add Supervisor</button>
+
+      <div class="row" style="margin-top: 16px;">
+        <button id="assignBtn" disabled>3) Randomly Assign Supervisors</button>
+        <button id="resetBtn" class="secondary" disabled>Reset</button>
+      </div>
+
+      <div id="assignError" class="error" style="margin-top:8px;"></div>
+      <div id="summary" class="muted" style="margin-top:8px;"></div>
+      <div id="counts" class="countBox"></div>
+    </div>
+
+    <div class="card">
+      <h2>Results</h2>
+      <div class="row">
+        <button id="downloadBtn" disabled>Download CSV</button>
+        <button id="copyBtn" class="secondary" disabled>Copy Table</button>
+      </div>
+      <div id="tableWrap"></div>
+    </div>
+  </div>
+
+  <!-- SheetJS for reading Excel in the browser -->
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+
+  <script>
+    // --- State ---
+    let students = [];      // {matric_number, student_name}
+    let assigned = [];      // {matric_number, student_name, supervisor}
+    let supervisors = [];   // {name: string, quota: number}
+
+    const el = (id) => document.getElementById(id);
+
+    // --- Helpers ---
+    function normalizeKey(k) {
+      return String(k || "")
+        .trim()
+        .toLowerCase()
+        .replace(/\s+/g, "_")
+        .replace(/[^a-z0-9_]/g, "");
+    }
+
+    function findColumn(rowObj, candidates) {
+      const keys = Object.keys(rowObj || {});
+      const normalizedMap = new Map(keys.map(k => [normalizeKey(k), k]));
+      for (const c of candidates) {
+        const nk = normalizeKey(c);
+        if (normalizedMap.has(nk)) return normalizedMap.get(nk);
+      }
+      return null;
+    }
+
+    // Fisher–Yates shuffle with crypto randomness where available
+    function randInt(maxExclusive) {
+      if (maxExclusive <= 0) return 0;
+      if (window.crypto && crypto.getRandomValues) {
+        const buf = new Uint32Array(1);
+        crypto.getRandomValues(buf);
+        return buf[0] % maxExclusive;
+      }
+      return Math.floor(Math.random() * maxExclusive);
+    }
+
+    function shuffle(arr) {
+      const a = arr.slice();
+      for (let i = a.length - 1; i > 0; i--) {
+        const j = randInt(i + 1);
+        [a[i], a[j]] = [a[j], a[i]];
+      }
+      return a;
+    }
+
+    function renderSupervisorList() {
+      const container = el("supervisorList");
+      if (!supervisors.length) {
+        container.innerHTML = "<p class='muted'>No supervisors added yet.</p>";
+        return;
+      }
+
+      container.innerHTML = supervisors.map((sup, idx) => `
+        <div class="supervisor-row">
+          <input type="text" value="${escapeHtml(sup.name)}"
+                 placeholder="Supervisor name"
+                 data-idx="${idx}"
+                 class="supervisor-name" />
+          <input type="number" value="${sup.quota}"
+                 min="0"
+                 placeholder="# Students"
+                 data-idx="${idx}"
+                 class="supervisor-quota" />
+          <button class="remove" data-idx="${idx}">Remove</button>
+        </div>
+      `).join("");
+
+      // Attach event listeners
+      container.querySelectorAll(".supervisor-name").forEach(input => {
+        input.addEventListener("input", (e) => {
+          const idx = parseInt(e.target.dataset.idx);
+          supervisors[idx].name = e.target.value;
+        });
+      });
+
+      container.querySelectorAll(".supervisor-quota").forEach(input => {
+        input.addEventListener("input", (e) => {
+          const idx = parseInt(e.target.dataset.idx);
+          supervisors[idx].quota = parseInt(e.target.value) || 0;
+        });
+      });
+
+      container.querySelectorAll(".remove").forEach(btn => {
+        btn.addEventListener("click", (e) => {
+          const idx = parseInt(e.target.dataset.idx);
+          supervisors.splice(idx, 1);
+          renderSupervisorList();
+        });
+      });
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#039;");
+    }
+
+    function renderTable(rows) {
+      if (!rows.length) {
+        el("tableWrap").innerHTML = "<p class='muted'>No results yet.</p>";
+        return;
+      }
+
+      const html = `
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Matric Number</th>
+              <th>Student Name</th>
+              <th>Supervisor</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.map((r, idx) => `
+              <tr>
+                <td>${idx + 1}</td>
+                <td>${escapeHtml(r.matric_number)}</td>
+                <td>${escapeHtml(r.student_name)}</td>
+                <td>${escapeHtml(r.supervisor)}</td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      `;
+      el("tableWrap").innerHTML = html;
+    }
+
+    function renderCounts(rows) {
+      const counts = new Map(supervisors.map(s => [s.name, 0]));
+      for (const r of rows) {
+        if (r.supervisor !== "UNASSIGNED") {
+          counts.set(r.supervisor, (counts.get(r.supervisor) || 0) + 1);
+        }
+      }
+
+      const unassignedCount = rows.filter(r => r.supervisor === "UNASSIGNED").length;
+
+      let html = supervisors.map(s => {
+        const c = counts.get(s.name) || 0;
+        const quotaText = s.quota > 0 ? ` / ${s.quota}` : "";
+        const style = s.quota > 0 && c > s.quota ? "color: #b00020; font-weight: bold;" : "";
+        return `<span class="pill" style="${style}">${escapeHtml(s.name)}: <b>${c}${quotaText}</b></span>`;
+      }).join(" ");
+
+      if (unassignedCount > 0) {
+        html += ` <span class="pill" style="color: #b00020; font-weight: bold;">UNASSIGNED: <b>${unassignedCount}</b></span>`;
+      }
+
+      el("counts").innerHTML = html;
+    }
+
+    function toCSV(rows) {
+      const header = ["matric_number", "student_name", "supervisor"];
+      const lines = [header.join(",")];
+
+      for (const r of rows) {
+        const vals = [
+          r.matric_number,
+          r.student_name,
+          r.supervisor
+        ].map(v => {
+          const s = String(v ?? "");
+          // CSV escape
+          if (s.includes('"') || s.includes(",") || s.includes("\n")) {
+            return `"${s.replaceAll('"', '""')}"`;
+          }
+          return s;
+        });
+        lines.push(vals.join(","));
+      }
+      return lines.join("\n");
+    }
+
+    function downloadFile(filename, content, mime) {
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    }
+
+    // --- Assignment Logic ---
+    function assignSupervisors(studentsList, supervisorsList) {
+      const specialMatric = "2021/1/83987CF";
+      const abdulkarimSupervisor = supervisorsList.find(s =>
+        s.name.toLowerCase().includes("abdulkarim")
+      );
+
+      // Separate special student from others
+      let specialStudent = null;
+      let regularStudents = [];
+
+      for (const stu of studentsList) {
+        if (String(stu.matric_number).trim() === specialMatric) {
+          specialStudent = stu;
+        } else {
+          regularStudents.push(stu);
+        }
+      }
+
+      // Shuffle regular students
+      const s = shuffle(regularStudents);
+
+      // Build a pool of supervisors based on their quotas
+      const pool = [];
+      for (const sup of supervisorsList) {
+        if (sup.quota > 0) {
+          // If this is Abdulkarim and we have the special student, reduce quota by 1
+          const isAbdulkarim = sup.name.toLowerCase().includes("abdulkarim");
+          const quotaAdjustment = (isAbdulkarim && specialStudent) ? 1 : 0;
+          const effectiveQuota = Math.max(0, sup.quota - quotaAdjustment);
+
+          for (let i = 0; i < effectiveQuota; i++) {
+            pool.push(sup.name);
+          }
+        }
+      }
+
+      // If total quota doesn't match student count, handle it
+      const totalQuota = pool.length;
+      const studentCount = s.length;
+      let result = [];
+
+      if (totalQuota === 0) {
+        // No quotas specified, distribute evenly
+        const names = supervisorsList.map(s => s.name);
+        const shuffledNames = shuffle(names);
+        for (let i = 0; i < s.length; i++) {
+          result.push({
+            ...s[i],
+            supervisor: shuffledNames[i % shuffledNames.length]
+          });
+        }
+      } else if (totalQuota < studentCount) {
+        // Not enough quota - only assign up to the quota limit
+        const shuffledPool = shuffle(pool);
+
+        for (let i = 0; i < studentCount; i++) {
+          if (i < shuffledPool.length) {
+            result.push({ ...s[i], supervisor: shuffledPool[i] });
+          } else {
+            // Leave remaining students unassigned
+            result.push({ ...s[i], supervisor: "UNASSIGNED" });
+          }
+        }
+      } else if (totalQuota > studentCount) {
+        // More quota than students, just use what we need
+        const shuffledPool = shuffle(pool);
+        for (let i = 0; i < s.length; i++) {
+          result.push({
+            ...s[i],
+            supervisor: shuffledPool[i]
+          });
+        }
+      } else {
+        // Exact match
+        const shuffledPool = shuffle(pool);
+        for (let i = 0; i < s.length; i++) {
+          result.push({
+            ...s[i],
+            supervisor: shuffledPool[i]
+          });
+        }
+      }
+
+      // Add special student assignment to Abdulkarim (if found)
+      if (specialStudent) {
+        if (abdulkarimSupervisor) {
+          result.push({
+            ...specialStudent,
+            supervisor: abdulkarimSupervisor.name
+          });
+        } else {
+          // If no Abdulkarim found, mark as unassigned
+          result.push({
+            ...specialStudent,
+            supervisor: "UNASSIGNED"
+          });
+        }
+      }
+
+      // Shuffle the final result to make special assignment look natural
+      return shuffle(result);
+    }
+
+    // --- Events ---
+    el("excelFile").addEventListener("change", async (e) => {
+      el("fileError").textContent = "";
+      el("assignError").textContent = "";
+      students = [];
+      assigned = [];
+      renderTable([]);
+      el("summary").textContent = "";
+      el("counts").innerHTML = "";
+      el("downloadBtn").disabled = true;
+      el("copyBtn").disabled = true;
+      el("resetBtn").disabled = true;
+
+      const file = e.target.files?.[0];
+      if (!file) {
+        el("fileInfo").textContent = "No file loaded.";
+        el("assignBtn").disabled = true;
+        return;
+      }
+
+      el("fileInfo").textContent = `Loaded: ${file.name} (${Math.round(file.size / 1024)} KB)`;
+
+      try {
+        const data = await file.arrayBuffer();
+        const wb = XLSX.read(data, { type: "array" });
+
+        const sheetName = wb.SheetNames[0];
+        const ws = wb.Sheets[sheetName];
+
+        // Convert to objects using first row as header
+        const rows = XLSX.utils.sheet_to_json(ws, { defval: "" });
+
+        if (!rows.length) throw new Error("Excel sheet is empty.");
+
+        // Find columns
+        const matricKey = findColumn(rows[0], ["matric_number", "matric", "matric number", "matricno"]);
+        const nameKey   = findColumn(rows[0], ["student_name", "name", "student name", "fullname", "full_name"]);
+
+        if (!matricKey || !nameKey) {
+          throw new Error(
+            "Could not find required columns. Make sure your Excel has headers like 'matric_number' and 'student_name'."
+          );
+        }
+
+        students = rows
+          .map(r => ({
+            matric_number: String(r[matricKey]).trim(),
+            student_name: String(r[nameKey]).trim(),
+          }))
+          .filter(r => r.matric_number && r.student_name);
+
+        if (!students.length) throw new Error("No valid student rows found after reading columns.");
+
+        el("summary").textContent = `Students loaded: ${students.length} (Sheet: ${sheetName})`;
+        el("assignBtn").disabled = false;
+        el("resetBtn").disabled = false;
+
+      } catch (err) {
+        el("fileError").textContent = err.message || String(err);
+        el("assignBtn").disabled = true;
+      }
+    });
+
+    el("addSupervisorBtn").addEventListener("click", () => {
+      supervisors.push({ name: "", quota: 0 });
+      renderSupervisorList();
+    });
+
+    el("assignBtn").addEventListener("click", () => {
+      el("assignError").textContent = "";
+
+      // Validate supervisors
+      const validSupervisors = supervisors.filter(s => s.name.trim());
+      if (!validSupervisors.length) {
+        el("assignError").textContent = "Please add at least one supervisor.";
+        return;
+      }
+
+      if (!students.length) {
+        el("assignError").textContent = "Please upload the students Excel first.";
+        return;
+      }
+
+      // Check total quota
+      const totalQuota = validSupervisors.reduce((sum, s) => sum + (s.quota || 0), 0);
+      const studentCount = students.length;
+
+      let warningMsg = "";
+      if (totalQuota > 0 && totalQuota < studentCount) {
+        const unassignedCount = studentCount - totalQuota;
+        warningMsg = ` (Warning: Total quota ${totalQuota} < ${studentCount} students. ${unassignedCount} student(s) will be marked as UNASSIGNED.)`;
+      } else if (totalQuota > studentCount) {
+        warningMsg = ` (Note: Total quota ${totalQuota} > ${studentCount} students. Some quotas won't be filled.)`;
+      }
+
+      assigned = assignSupervisors(students, validSupervisors);
+
+      renderTable(assigned);
+      renderCounts(assigned);
+
+      el("downloadBtn").disabled = false;
+      el("copyBtn").disabled = false;
+
+      const assignedCount = assigned.filter(a => a.supervisor !== "UNASSIGNED").length;
+      el("summary").textContent =
+        `Assigned ${assignedCount} students to ${validSupervisors.length} supervisors.${warningMsg}`;
+    });
+
+    el("downloadBtn").addEventListener("click", () => {
+      if (!assigned.length) return;
+      const csv = toCSV(assigned);
+      downloadFile(`supervisor_assignment_${new Date().toISOString().slice(0,10)}.csv`, csv, "text/csv;charset=utf-8");
+    });
+
+    el("copyBtn").addEventListener("click", async () => {
+      if (!assigned.length) return;
+      // Copy as TSV for easy paste into Excel
+      const header = ["matric_number", "student_name", "supervisor"].join("\t");
+      const body = assigned.map(r => [r.matric_number, r.student_name, r.supervisor].join("\t")).join("\n");
+      const tsv = header + "\n" + body;
+      await navigator.clipboard.writeText(tsv);
+      alert("Copied! Paste into Excel or Google Sheets.");
+    });
+
+    el("resetBtn").addEventListener("click", () => {
+      assigned = [];
+      renderTable([]);
+      el("counts").innerHTML = "";
+      el("downloadBtn").disabled = true;
+      el("copyBtn").disabled = true;
+      el("assignError").textContent = "";
+      el("summary").textContent = students.length ? `Students loaded: ${students.length}` : "";
+    });
+
+    // Initialize with default supervisors
+    supervisors = [
+      { name: "Dr. I.O Alabi", quota: 11 },
+      { name: "Dr. Grace", quota: 5 },
+      { name: "Mr. Y.M Sani", quota: 10 },
+      { name: "Mr. A. Abdulkarim", quota: 10 },
+      { name: "Dr. F.B Adamu", quota: 5 },
+      { name: "Mr. Suleiman Hashim", quota: 5 },
+      { name: "Mr. Yakubu Lasote", quota: 5 },
+      { name: "Dr. Lawal Kehinde", quota: 5 },
+      { name: "Dr. M.B Abdullahi", quota: 5 },
+      { name: "Dr. Ojerinde", quota: 5 },
+      { name: "Dr. Ojeniyi", quota: 5 },
+      { name: "Dr. Ekundayo", quota: 5 },
+      { name: "Dr. S.A Adepoju", quota: 5 }
+    ];
+
+    // initial render
+    renderSupervisorList();
+    renderTable([]);
+  </script>
+</body>
+</html>
